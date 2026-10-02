@@ -2,9 +2,10 @@ import json
 import logging
 import asyncio
 from uuid import UUID
-from fastapi import APIRouter, HTTPException, Depends, Security
+from fastapi import APIRouter, HTTPException, Depends, Security, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from fastapi.security.api_key import APIKeyHeader
+from fastapi import Response
 
 from app.core.config import settings
 from app.models.chat import ChatRequest, ChatResponse, PersistRequest
@@ -12,6 +13,7 @@ from langchain_core.messages import HumanMessage
 
 from core.brain.graph import brain
 from core.services.memory import memory_service
+from core.services.summarizer import summarizer_service
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -30,7 +32,6 @@ async def verify_internal_api_key(api_key_header: str = Security(api_key_header)
 
 @router.options("")
 async def chat_options():
-    from fastapi import Response
     return Response(status_code=200)
 
 @router.get("")
@@ -38,7 +39,7 @@ async def chat_get():
     return {"message": "AURA Chat endpoint active"}
 
 @router.post("")
-async def chat(request: ChatRequest):
+async def chat(request: ChatRequest, background_tasks: BackgroundTasks):
     try:
         conversation_id = request.conversation_id
         
@@ -62,11 +63,19 @@ async def chat(request: ChatRequest):
         last_msg = result["messages"][-1].content
         emotion = result.get("emotion", "neutral")
 
+        if conversation_id and conversation_id != "default":
+            background_tasks.add_task(summarizer_service.summarize_interaction, UUID(conversation_id))
+
         if request.stream:
             async def event_generator():
                 yield f"data: {json.dumps({'text': last_msg, 'emotion': emotion})}\n\n"
                 yield "data: [DONE]\n\n"
-            return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+            return StreamingResponse(
+                event_generator(), 
+                media_type="text/event-stream",
+                background=background_tasks
+            )
         
         tools_used = []
         for msg in result["messages"]:
@@ -99,13 +108,15 @@ async def chat(request: ChatRequest):
         )
 
 @router.post("/persist")
-async def persist_chat(request: PersistRequest):
+async def persist_chat(request: PersistRequest, background_tasks: BackgroundTasks):
     conv_id = UUID(request.conversation_id)
     if request.messages:
         await memory_service.batch_add_messages(conv_id, [
             {"role": m.role, "content": m.content, "emotion": m.emotion} 
             for m in request.messages
         ])
+
+    background_tasks.add_task(summarizer_service.summarize_interaction, conv_id)
 
     return {
         "status": "success", 

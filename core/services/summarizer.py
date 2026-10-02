@@ -19,6 +19,10 @@ class Summarizer:
                 logger.info(f"No History on : {conversation_id}")
                 return "No History."
 
+            # Summarize after 3 interaction
+            if len(history) % 6 != 0:
+                return "Skipped: Token optimization"
+
             chat_text = ""
             for m in history:
                 role = "User" if m["role"] == "user" else "AURA"
