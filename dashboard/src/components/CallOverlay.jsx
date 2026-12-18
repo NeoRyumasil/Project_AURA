@@ -24,6 +24,7 @@ export default function CallOverlay({ onClose, conversationId }) {
     const [activeCueExpr, setActiveCueExpr] = useState(null)
     const [chatHistory, setChatHistory] = useState([])
     const [chatOpen, setChatOpen] = useState(true)
+    const [chatInput, setChatInput] = useState('')
     const [sttLang, setSttLang] = useState(() => {
         try {
             const saved = localStorage.getItem('aura_stt_language')
@@ -242,6 +243,30 @@ export default function CallOverlay({ onClose, conversationId }) {
         }
     }, [])
 
+    const handleSendChat = useCallback(async (e) => {
+        e?.preventDefault()
+        const text = chatInput.trim()
+        if (!text) return
+        const room = roomRef.current
+        if (!room?.localParticipant || status !== 'connected') return
+
+        const msgId = `chat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+        setChatInput('')
+        setChatHistory((prev) => [
+            ...prev,
+            { id: msgId, role: 'user', text, timestamp: Date.now() },
+        ])
+
+        try {
+            const payload = new TextEncoder().encode(
+                JSON.stringify({ type: 'chat_message', text, id: msgId })
+            )
+            await room.localParticipant.publishData(payload, { reliable: true, topic: 'avatar' })
+        } catch (err) {
+            console.warn('[AURA] Failed to publish chat message:', err)
+        }
+    }, [chatInput, status])
+
     const triggerDebugExpression = useCallback((key, duration = 8.0) => {
         if (cycleTimerRef.current) { clearInterval(cycleTimerRef.current); cycleTimerRef.current = null; setCycling(false) }
         if (cueTimerRef.current) { clearTimeout(cueTimerRef.current); cueTimerRef.current = null }
@@ -373,7 +398,7 @@ export default function CallOverlay({ onClose, conversationId }) {
                             {chatHistory.length === 0 ? (
                                 <div className="h-full flex items-center justify-center text-center px-4">
                                     <p className="text-xs text-slate-400 leading-relaxed">
-                                        Mulai berbicara — riwayat percakapan akan muncul di sini.
+                                        Mulai berbicara atau ketik pesan — riwayat percakapan akan muncul di sini.
                                     </p>
                                 </div>
                             ) : (
@@ -402,6 +427,30 @@ export default function CallOverlay({ onClose, conversationId }) {
                             )}
                             <div ref={chatEndRef} />
                         </div>
+
+                        <form
+                            onSubmit={handleSendChat}
+                            className="flex items-center gap-2 px-3 py-2.5 border-t border-slate-200/80 bg-white/80 shrink-0"
+                        >
+                            <input
+                                type="text"
+                                value={chatInput}
+                                onChange={(e) => setChatInput(e.target.value)}
+                                disabled={status !== 'connected'}
+                                placeholder={status === 'connected' ? 'Ketik pesan untuk AURA...' : 'Menghubungkan...'}
+                                aria-label="Ketik pesan untuk AURA"
+                                className="flex-1 min-w-0 px-3 py-1.5 rounded-full bg-slate-100/90 border border-slate-200/80 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#f97316] focus:bg-white transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                            />
+                            <button
+                                type="submit"
+                                disabled={status !== 'connected' || !chatInput.trim()}
+                                aria-label="Kirim pesan"
+                                title="Kirim pesan"
+                                className="w-8 h-8 rounded-full bg-[#f97316] hover:bg-[#ea580c] text-white flex items-center justify-center shrink-0 shadow-sm transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                                <span className="material-icons-round text-base">send</span>
+                            </button>
+                        </form>
                     </div>
                 ) : (
                     <button

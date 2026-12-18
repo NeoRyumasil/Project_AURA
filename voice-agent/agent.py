@@ -190,7 +190,9 @@ class AiServiceLLMStream(llm.LLMStream):
             if hasattr(TTS_PLUGIN, "clear_expressions"):
                 TTS_PLUGIN.clear_expressions()
 
-            self._session = aiohttp.ClientSession()
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=120)
+            )
             expression_sent = False
             emitted_any_text = False
             searching_active = False
@@ -198,7 +200,7 @@ class AiServiceLLMStream(llm.LLMStream):
                 self._resp = resp
                 resp.raise_for_status()
                 async for line in resp.content:
-                    line = line.decode('utf-8').strip()
+                    line = line.decode('utf-8', errors='replace').strip()
                     if line.startswith("data: "):
                         data_str = line[6:]
                         if data_str == "[DONE]":
@@ -242,6 +244,9 @@ class AiServiceLLMStream(llm.LLMStream):
 
                             text = data.get("text", "")
                             if text:
+                                if searching_active:
+                                    searching_active = False
+                                    asyncio.create_task(BRIDGE.send_status("ready", "Live Interaction"))
                                 emitted_any_text = True
                                 delta = llm.ChoiceDelta(role="assistant", content=text)
                                 chunk = llm.ChatChunk(id=str(uuid.uuid4()), delta=delta)
@@ -369,6 +374,32 @@ async def voice_session(ctx: agents.JobContext):
     logger.info(f"User connected: {ctx.room.name}")
 
     stt_state = {"plugin": LOCAL_STT_SINGLETON, "lang": STT_LANGUAGE}
+    session_state = {"session": None, "agent": None, "pending_chat": []}
+
+    def _dispatch_text_message(text: str, msg_id: str | None = None) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        active_session = session_state.get("session")
+        active_agent = session_state.get("agent")
+        if active_session is None:
+            session_state["pending_chat"].append((cleaned, msg_id))
+            logger.info(f"[CHAT] Queued text input while session initializes: {cleaned[:60]}")
+            return
+        if active_agent is not None:
+            active_agent.reset_activity()
+            active_agent._last_user_text = cleaned
+            active_agent._user_turns_count += 1
+        user_msg = (
+            llm.ChatMessage(role="user", content=[cleaned], id=msg_id)
+            if msg_id
+            else llm.ChatMessage(role="user", content=[cleaned])
+        )
+        logger.info(f"[CHAT] Processing text input from voice UI: {cleaned[:80]}")
+        try:
+            active_session.generate_reply(user_input=user_msg, allow_interruptions=True)
+        except Exception as chat_err:
+            logger.warning(f"[CHAT] Failed to generate voice reply for text input: {chat_err}")
 
     def _map_deepgram_lang(lang: str) -> str:
         norm = (lang or "id").strip().lower()
@@ -395,6 +426,11 @@ async def voice_session(ctx: agents.JobContext):
                         dg_lang = _map_deepgram_lang(new_lang)
                         plugin.update_options(language=dg_lang)
                         logger.info(f"[STT] Live Deepgram nova-3 language switch -> {dg_lang}")
+            elif msg.get("type") == "chat_message":
+                text = str(msg.get("text") or "").strip()
+                msg_id = str(msg.get("id") or "").strip() or None
+                if text:
+                    _dispatch_text_message(text, msg_id=msg_id)
         except Exception as data_err:
             logger.debug(f"Ignored data packet: {data_err}")
 
@@ -576,6 +612,8 @@ async def voice_session(ctx: agents.JobContext):
         room=ctx.room,
         agent=agent_instance,
     )
+    session_state["session"] = session
+    session_state["agent"] = agent_instance
 
     if vtube_connected:
         await VTUBE.set_expression("happy")
@@ -594,6 +632,12 @@ async def voice_session(ctx: agents.JobContext):
             await session.generate_reply(instructions=instruction, allow_interruptions=False)
         except Exception as e:
             logger.warning(f"Could not deliver dynamic greeting: {e}")
+
+    if session_state["pending_chat"]:
+        queued = list(session_state["pending_chat"])
+        session_state["pending_chat"].clear()
+        for pending_text, pending_id in queued:
+            _dispatch_text_message(pending_text, msg_id=pending_id)
 
     memory_extracted = False
 

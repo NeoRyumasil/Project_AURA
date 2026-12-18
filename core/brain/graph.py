@@ -21,6 +21,7 @@ import httpx
 from core.services.avatar_tools import (
     AVATAR_EXPRESSION_TOOL,
     execute_avatar_expression_tool,
+    infer_expression_beats,
     normalize_expressions,
 )
 from core.services.db import db
@@ -57,9 +58,94 @@ def _get_http_client() -> httpx.AsyncClient:
     return _http_client
 
 
-# Scrub any leaked raw DeepSeek DSML / XML tool-call markup
+# Scrub any leaked raw DeepSeek DSML / XML tool-call / reasoning markup
+_THINK_BLOCK_RE = re.compile(r"<(think|thought)>[\s\S]*?</\1>", re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<(think|thought)>[\s\S]*$", re.IGNORECASE)
 _DSML_RE = re.compile(r"<[｜|]DSML[｜|][\s\S]*$", re.IGNORECASE)
 _XML_TOOL_RE = re.compile(r"<(function_calls|tool_call|invoke)[\s\S]*$", re.IGNORECASE)
+_STREAM_SENTENCE_BOUNDARY_RE = re.compile(r"^(.*?[.!?。！？])\s+(.*)$", re.DOTALL)
+_OPEN_THINK_TAGS = ("<think>", "<thought>")
+
+
+class _ReasoningStreamFilter:
+    """
+    Stateful streaming filter that strips `<think>...</think>` and `<thought>...</thought>`
+    blocks (including tags split across SSE chunks and unclosed blocks at EOF).
+    """
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._close_tag = "</think>"
+        self._buf = ""
+        self._emitted_visible = False
+
+    @staticmethod
+    def _is_tag_prefix(candidate: str, tags: tuple[str, ...]) -> bool:
+        low = candidate.lower()
+        return any(tag.startswith(low) for tag in tags)
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += chunk
+        out_parts: list[str] = []
+
+        while self._buf:
+            if self._in_think:
+                low = self._buf.lower()
+                close_idx = low.find(self._close_tag)
+                if close_idx != -1:
+                    self._buf = self._buf[close_idx + len(self._close_tag) :]
+                    self._in_think = False
+                    if not self._emitted_visible:
+                        self._buf = self._buf.lstrip()
+                    continue
+                keep = len(self._close_tag) - 1
+                if len(self._buf) > keep:
+                    self._buf = self._buf[-keep:]
+                break
+            else:
+                lt_idx = self._buf.find("<")
+                if lt_idx == -1:
+                    out_parts.append(self._buf)
+                    self._buf = ""
+                    break
+                if lt_idx > 0:
+                    out_parts.append(self._buf[:lt_idx])
+                    self._buf = self._buf[lt_idx:]
+
+                low = self._buf.lower()
+                matched_open = next((t for t in _OPEN_THINK_TAGS if low.startswith(t)), None)
+                if matched_open:
+                    self._buf = self._buf[len(matched_open) :]
+                    self._in_think = True
+                    self._close_tag = "</" + matched_open[1:]
+                    continue
+
+                if self._is_tag_prefix(self._buf, _OPEN_THINK_TAGS):
+                    break
+
+                out_parts.append(self._buf[0])
+                self._buf = self._buf[1:]
+
+        out = "".join(out_parts)
+        if not self._emitted_visible and out:
+            out = out.lstrip()
+        if out:
+            self._emitted_visible = True
+        return out
+
+    def flush(self) -> str:
+        if self._in_think:
+            self._buf = ""
+            return ""
+        out = self._buf
+        self._buf = ""
+        if not self._emitted_visible and out:
+            out = out.lstrip()
+        if out:
+            self._emitted_visible = True
+        return out
 
 
 @dataclass
@@ -71,7 +157,9 @@ class _Message:
 def _scrub_leaked_markup(text: str) -> str:
     if not text:
         return ""
-    cleaned = _DSML_RE.sub("", text)
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    cleaned = _DSML_RE.sub("", cleaned)
     cleaned = _XML_TOOL_RE.sub("", cleaned)
     return cleaned.strip()
 
@@ -174,8 +262,22 @@ async def _stream_completion_round(
         "temperature": llm_cfg["temperature"],
         "stream": True,
     }
-    if "deepseek" in str(llm_cfg.get("model", "")).lower():
-        payload["reasoning"] = {"effort": "none"}
+    base_url_lower = str(llm_cfg.get("base_url", "")).lower()
+    model_lower = str(llm_cfg.get("model", "")).lower()
+    reasoning_key: Optional[str] = None
+    if "openrouter.ai" in base_url_lower:
+        if "deepseek" in model_lower:
+            payload["reasoning"] = {"effort": "none", "exclude": True}
+        else:
+            payload["reasoning"] = {"exclude": True}
+        reasoning_key = "reasoning"
+    elif "api.groq.com" in base_url_lower:
+        payload["include_reasoning"] = False
+        reasoning_key = "include_reasoning"
+    elif "deepseek" in model_lower:
+        payload["reasoning"] = {"effort": "none", "exclude": True}
+        reasoning_key = "reasoning"
+
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = tool_choice
@@ -183,51 +285,71 @@ async def _stream_completion_round(
             payload["parallel_tool_calls"] = True
 
     tool_calls_acc: dict[int, dict[str, Any]] = {}
+    avatar_tool_notified = False
+    yielded_any = False
 
-    async with client.stream(
-        "POST",
-        f"{llm_cfg['base_url']}/chat/completions",
-        headers=llm_cfg["headers"],
-        json=payload,
-    ) as resp:
-        resp.raise_for_status()
-        async for line in resp.aiter_lines():
-            if not line or not line.startswith("data:"):
-                continue
-            raw = line[5:].strip()
-            if not raw or raw == "[DONE]":
-                break
-            try:
-                chunk = json.loads(raw)
-            except Exception:
-                continue
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            delta = choices[0].get("delta") or {}
+    while True:
+        try:
+            async with client.stream(
+                "POST",
+                f"{llm_cfg['base_url']}/chat/completions",
+                headers=llm_cfg["headers"],
+                json=payload,
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    raw = line[5:].strip()
+                    if not raw or raw == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(raw)
+                    except Exception:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
 
-            if delta.get("tool_calls"):
-                for tc in delta["tool_calls"]:
-                    idx = int(tc.get("index", 0))
-                    entry = tool_calls_acc.setdefault(
-                        idx,
-                        {
-                            "id": tc.get("id") or f"call_{idx}",
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                        },
-                    )
-                    if tc.get("id"):
-                        entry["id"] = tc["id"]
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        entry["function"]["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        entry["function"]["arguments"] += fn["arguments"]
+                    if delta.get("tool_calls"):
+                        for tc in delta["tool_calls"]:
+                            idx = int(tc.get("index", 0))
+                            entry = tool_calls_acc.setdefault(
+                                idx,
+                                {
+                                    "id": tc.get("id") or f"call_{idx}",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            if tc.get("id"):
+                                entry["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                entry["function"]["name"] += fn["name"]
+                                if entry["function"]["name"] == "set_avatar_expression" and not avatar_tool_notified:
+                                    avatar_tool_notified = True
+                                    yielded_any = True
+                                    yield {"kind": "avatar_tool_pending"}
+                            if fn.get("arguments"):
+                                entry["function"]["arguments"] += fn["arguments"]
 
-            content = delta.get("content")
-            if content:
-                yield {"kind": "delta", "text": content}
+                    content = delta.get("content")
+                    if content:
+                        yielded_any = True
+                        yield {"kind": "delta", "text": content}
+            break
+        except httpx.HTTPStatusError as http_err:
+            status_code = http_err.response.status_code if http_err.response is not None else None
+            if not yielded_any and reasoning_key and status_code in (400, 422):
+                logger.warning(
+                    f"Provider rejected '{reasoning_key}' (HTTP {status_code}); retrying stream without it."
+                )
+                payload.pop(reasoning_key, None)
+                reasoning_key = None
+                continue
+            raise
 
     if tool_calls_acc:
         ordered = [tool_calls_acc[i] for i in sorted(tool_calls_acc.keys())]
@@ -410,41 +532,105 @@ class AuraBrain:
         use_research_tools = (mode != "voice") or bool(_VOICE_RESEARCH_RE.search(user_text))
 
         # Single-pass streaming tool loop:
-        # - Voice mode: `set_avatar_expression` on every turn + research tools when needed.
+        # - Voice mode: `set_avatar_expression` offered optionally on round 0 (max 1 call/turn)
+        #   + research tools when needed. Never force `tool_choice="required"`.
         # - Text chat: research tools only (no Live2D avatar expression tool).
         full_emitted_parts: list[str] = []
         primary_emotion = "neutral"
         expression_triggered = False
+        auto_expr_mode = False
+        auto_expr_buf = ""
+        auto_beats_emitted = 0
+        last_auto_expressions: list[str] = []
         has_tool_history = False
-        force_required_voice_tool = use_avatar_tool
         round_idx = 0
 
-        available_tools: list[dict[str, Any]] = []
-        if use_avatar_tool:
-            available_tools.append(AVATAR_EXPRESSION_TOOL)
-        if use_research_tools:
-            available_tools.extend(RESEARCH_TOOL_SCHEMAS)
+        def _drain_auto_expression_events(
+            *, force_flush: bool = False, suppress: bool = False
+        ) -> list[dict[str, Any]]:
+            nonlocal expression_triggered, auto_expr_mode, primary_emotion
+            nonlocal auto_expr_buf, auto_beats_emitted, last_auto_expressions
+
+            if not use_avatar_tool or suppress or auto_beats_emitted >= 3:
+                return []
+            if expression_triggered and not auto_expr_mode:
+                return []
+
+            out_events: list[dict[str, Any]] = []
+
+            def _emit_from_sentences(sentences_to_check: list[str]) -> None:
+                nonlocal expression_triggered, auto_expr_mode, primary_emotion
+                nonlocal auto_beats_emitted, last_auto_expressions
+                for sent in sentences_to_check:
+                    if auto_beats_emitted >= 3:
+                        break
+                    beats = infer_expression_beats(
+                        sent,
+                        user_text=user_text if auto_beats_emitted == 0 else "",
+                        max_beats=3 - auto_beats_emitted,
+                        include_first_cue=(auto_beats_emitted > 0),
+                    )
+                    for beat in beats:
+                        if auto_beats_emitted >= 3:
+                            break
+                        if auto_beats_emitted > 0 and beat["expressions"] == last_auto_expressions:
+                            continue
+                        ev_expr: dict[str, Any] = {
+                            "type": "expression",
+                            "expressions": beat["expressions"],
+                            "duration": beat["duration"],
+                        }
+                        if auto_beats_emitted > 0 and beat.get("cue"):
+                            ev_expr["cue"] = beat["cue"]
+                        out_events.append(ev_expr)
+                        if auto_beats_emitted == 0:
+                            primary_emotion = beat["expressions"][0]
+                            expression_triggered = True
+                            auto_expr_mode = True
+                            out_events.append({"type": "emotion", "emotion": primary_emotion})
+                        last_auto_expressions = beat["expressions"]
+                        auto_beats_emitted += 1
+
+            completed_sentences: list[str] = []
+            while True:
+                m = _STREAM_SENTENCE_BOUNDARY_RE.match(auto_expr_buf)
+                if not m:
+                    break
+                sent = m.group(1).strip()
+                auto_expr_buf = m.group(2)
+                if sent:
+                    completed_sentences.append(sent)
+
+            if completed_sentences:
+                _emit_from_sentences(completed_sentences)
+
+            if force_flush and auto_expr_buf.strip() and auto_beats_emitted < 3:
+                remaining_text = auto_expr_buf.strip()
+                auto_expr_buf = ""
+                _emit_from_sentences([remaining_text])
+
+            return out_events
 
         while round_idx <= MAX_TOOL_ROUNDS:
             tool_choice = "auto"
+            round_tools: list[dict[str, Any]] = []
+            if use_avatar_tool and not expression_triggered and round_idx == 0:
+                round_tools.append(AVATAR_EXPRESSION_TOOL)
+            if use_research_tools:
+                round_tools.extend(RESEARCH_TOOL_SCHEMAS)
+
             if round_idx < MAX_TOOL_ROUNDS and len(tools_used) < MAX_TOOL_CALLS:
-                if use_research_tools:
-                    active_tools = available_tools or None
-                    if force_required_voice_tool and round_idx == 0 and active_tools:
-                        tool_choice = "required"
-                elif use_avatar_tool and round_idx == 0:
-                    active_tools = [AVATAR_EXPRESSION_TOOL]
-                    if force_required_voice_tool:
-                        tool_choice = "required"
-                elif has_tool_history and available_tools:
-                    # Keep tool schema present with tool_choice="none" so providers
+                if round_tools:
+                    active_tools = round_tools
+                elif has_tool_history and use_research_tools:
+                    # Keep research tool schema present with tool_choice="none" so providers
                     # never reject or empty-reply when role="tool" messages are in history.
-                    active_tools = available_tools
+                    active_tools = list(RESEARCH_TOOL_SCHEMAS)
                     tool_choice = "none"
                 else:
                     active_tools = None
-            elif has_tool_history and available_tools:
-                active_tools = available_tools
+            elif has_tool_history and use_research_tools:
+                active_tools = list(RESEARCH_TOOL_SCHEMAS)
                 tool_choice = "none"
             else:
                 active_tools = None
@@ -461,18 +647,30 @@ class AuraBrain:
 
             round_raw = ""
             round_tool_calls: list[dict[str, Any]] = []
+            round_has_avatar_tool = False
             emotion_header_checked = expression_triggered
             header_buf = ""
+            think_filter = _ReasoningStreamFilter()
 
             try:
                 async for item in _stream_completion_round(
                     client, llm_cfg, oai_messages, tools=active_tools, tool_choice=tool_choice
                 ):
+                    if item["kind"] == "avatar_tool_pending":
+                        round_has_avatar_tool = True
+                        continue
                     if item["kind"] == "tool_calls":
                         round_tool_calls = item["tool_calls"]
+                        if any(
+                            (tc.get("function") or {}).get("name") == "set_avatar_expression"
+                            for tc in round_tool_calls
+                        ):
+                            round_has_avatar_tool = True
                         continue
 
-                    delta = item["text"]
+                    delta = think_filter.feed(item["text"])
+                    if not delta:
+                        continue
                     round_raw += delta
                     if "DSML" in round_raw or "<function_calls" in round_raw:
                         break
@@ -492,18 +690,40 @@ class AuraBrain:
                             if rest:
                                 yield {"type": "status", "message": ""}
                                 full_emitted_parts.append(rest)
+                                auto_expr_buf += rest
+                                for auto_ev in _drain_auto_expression_events(suppress=round_has_avatar_tool):
+                                    yield auto_ev
                                 yield {"type": "token", "text": rest}
                             header_buf = ""
                         elif len(header_buf) > 28 and not header_buf.lstrip().startswith("["):
                             emotion_header_checked = True
                             yield {"type": "status", "message": ""}
                             full_emitted_parts.append(header_buf)
+                            auto_expr_buf += header_buf
+                            for auto_ev in _drain_auto_expression_events(suppress=round_has_avatar_tool):
+                                yield auto_ev
                             yield {"type": "token", "text": header_buf}
                             header_buf = ""
                     else:
                         yield {"type": "status", "message": ""}
                         full_emitted_parts.append(delta)
+                        auto_expr_buf += delta
+                        for auto_ev in _drain_auto_expression_events(suppress=round_has_avatar_tool):
+                            yield auto_ev
                         yield {"type": "token", "text": delta}
+
+                tail_delta = think_filter.flush()
+                if tail_delta and "DSML" not in round_raw and "<function_calls" not in round_raw:
+                    round_raw += tail_delta
+                    if not emotion_header_checked:
+                        header_buf += tail_delta
+                    else:
+                        yield {"type": "status", "message": ""}
+                        full_emitted_parts.append(tail_delta)
+                        auto_expr_buf += tail_delta
+                        for auto_ev in _drain_auto_expression_events(suppress=round_has_avatar_tool):
+                            yield auto_ev
+                        yield {"type": "token", "text": tail_delta}
 
                 if not emotion_header_checked and header_buf:
                     emo, rest = _parse_emotion_and_text(header_buf)
@@ -518,12 +738,11 @@ class AuraBrain:
                     if rest:
                         yield {"type": "status", "message": ""}
                         full_emitted_parts.append(rest)
+                        auto_expr_buf += rest
+                        for auto_ev in _drain_auto_expression_events(suppress=round_has_avatar_tool):
+                            yield auto_ev
                         yield {"type": "token", "text": rest}
             except Exception as stream_err:
-                if tool_choice == "required":
-                    logger.warning(f"tool_choice='required' failed ({stream_err}); retrying with tool_choice='auto'.")
-                    force_required_voice_tool = False
-                    continue
                 if active_tools is not None:
                     logger.warning(f"Tool-enabled stream failed ({stream_err}); retrying plain stream.")
                     use_research_tools = False
@@ -540,31 +759,27 @@ class AuraBrain:
             )
             remaining = MAX_TOOL_CALLS - research_used
             research_added = 0
+            avatar_call_in_round = False
             filtered_calls: list[dict[str, Any]] = []
             for tc in round_tool_calls:
                 fn = tc.get("function") or {}
                 fn_name = fn.get("name", "")
-                if fn_name != "set_avatar_expression":
-                    if research_added >= remaining:
+                if fn_name == "set_avatar_expression":
+                    if expression_triggered or avatar_call_in_round:
                         continue
+                    avatar_call_in_round = True
+                    filtered_calls.append(tc)
+                    continue
+                if research_added >= remaining:
+                    continue
                 sig = (fn_name, (fn.get("arguments") or "").strip().lower())
-                if fn_name == "set_avatar_expression" or sig not in seen_calls:
+                if sig not in seen_calls:
                     seen_calls.add(sig)
                     filtered_calls.append(tc)
-                    if fn_name != "set_avatar_expression":
-                        research_added += 1
+                    research_added += 1
 
             if not filtered_calls:
                 break
-
-            has_tool_history = True
-            oai_messages.append(
-                {
-                    "role": "assistant",
-                    "content": _scrub_leaked_markup(round_raw) or "",
-                    "tool_calls": filtered_calls,
-                }
-            )
 
             research_calls: list[dict[str, Any]] = []
             needs_followup = False
@@ -607,14 +822,6 @@ class AuraBrain:
                             ev_expr["cue"] = step["cue"]
                         yield ev_expr
                     yield {"type": "emotion", "emotion": primary_emotion}
-                    oai_messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.get("id", ""),
-                            "name": name,
-                            "content": json.dumps(expr_res, ensure_ascii=False),
-                        }
-                    )
                 else:
                     needs_followup = True
                     q = args.get("query") or args.get("url") or ""
@@ -628,6 +835,15 @@ class AuraBrain:
                     research_calls.append(tc)
 
             if research_calls:
+                has_tool_history = True
+                oai_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": _scrub_leaked_markup(round_raw) or "",
+                        "tool_calls": research_calls,
+                    }
+                )
+
                 async def _run_tc(tc_item: dict[str, Any]):
                     fn = tc_item.get("function") or {}
                     name = fn.get("name", "")
@@ -682,19 +898,49 @@ class AuraBrain:
                 and not m.get("tool_calls")
                 and m.get("content")
             ]
+            if plain_messages and plain_messages[0].get("role") == "system":
+                plain_messages[0] = {
+                    "role": "system",
+                    "content": (
+                        plain_messages[0]["content"]
+                        + "\n\n[DIRECT REPLY]\n"
+                        "Langsung ucapkan jawaban final yang jelas untuk user tanpa memanggil tool apapun "
+                        "dan tanpa menuliskan proses berpikir atau monolog internal."
+                    ),
+                }
             fallback_parts: list[str] = []
+            fallback_think_filter = _ReasoningStreamFilter()
             try:
                 async for item in _stream_completion_round(
                     client, llm_cfg, plain_messages, tools=None
                 ):
                     if item["kind"] == "delta" and item["text"]:
-                        if "DSML" in item["text"] or "<function_calls" in item["text"]:
+                        clean_delta = fallback_think_filter.feed(item["text"])
+                        if not clean_delta:
+                            continue
+                        if "DSML" in clean_delta or "<function_calls" in clean_delta:
                             break
-                        fallback_parts.append(item["text"])
-                        yield {"type": "token", "text": item["text"]}
+                        fallback_parts.append(clean_delta)
+                        auto_expr_buf += clean_delta
+                        for auto_ev in _drain_auto_expression_events():
+                            yield auto_ev
+                        yield {"type": "token", "text": clean_delta}
+                fb_tail = fallback_think_filter.flush()
+                if fb_tail and "DSML" not in fb_tail and "<function_calls" not in fb_tail:
+                    fallback_parts.append(fb_tail)
+                    auto_expr_buf += fb_tail
+                    for auto_ev in _drain_auto_expression_events():
+                        yield auto_ev
+                    yield {"type": "token", "text": fb_tail}
             except Exception as fb_err:
                 logger.error(f"[BRAIN] Clean fallback stream failed: {fb_err}")
             final_clean = _scrub_leaked_markup("".join(fallback_parts))
+
+        if use_avatar_tool and final_clean.strip():
+            if not auto_expr_buf.strip() and not expression_triggered:
+                auto_expr_buf = final_clean
+            for auto_ev in _drain_auto_expression_events(force_flush=True):
+                yield auto_ev
 
         final_emotion = primary_emotion or "neutral"
         if not expression_triggered:

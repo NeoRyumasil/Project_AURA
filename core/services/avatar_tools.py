@@ -8,6 +8,7 @@ bracketed `[emotion]` text tags.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # Canonical expression names recognized by dashboard/src/components/AvatarRenderer.jsx
@@ -232,3 +233,138 @@ def execute_avatar_expression_tool(arguments: dict[str, Any]) -> dict[str, Any]:
         "steps": steps,
         "summary": guidance,
     }
+
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+")
+_WORD_RE = re.compile(r"[0-9A-Za-zÀ-ÿ']+")
+
+_SURPRISE_RE = re.compile(
+    r"\b(wah+|wow+|serius(?:an)?|gila+|whoa+|astaga|anjir)\b",
+    re.IGNORECASE,
+)
+_AWE_RE = re.compile(
+    r"\b(keren banget|luar biasa|amazing|kece banget|gokil|fantastis)\b",
+    re.IGNORECASE,
+)
+_SERIOUS_RE = re.compile(
+    r"\b(hati[- ]hati|penting banget|jangan sampai|awas|waspada|bahaya|warning|careful)\b",
+    re.IGNORECASE,
+)
+_SAD_RE = re.compile(
+    r"\b(maaf|sorry|sayang banget|sedih|gagal|error|belum bisa|kasihan|turut)\b",
+    re.IGNORECASE,
+)
+_NERVOUS_RE = re.compile(
+    r"\b(waduh|aduh|duh|susah|bingung|ribet|rumit|gangguan|oops|uh oh|agak tricky)\b",
+    re.IGNORECASE,
+)
+_BLUSH_RE = re.compile(
+    r"\b(makasih|terima kasih|thank you|thanks|hebat|bagus banget|jadi malu|bisa aja|ah kamu|flattered)\b",
+    re.IGNORECASE,
+)
+_USER_PRAISE_RE = re.compile(
+    r"\b(makasih|terima kasih|thanks|thank you|keren|hebat|pintar|pinter|bagus banget|lucu|cantik|jago|mantap)\b",
+    re.IGNORECASE,
+)
+_CURIOUS_RE = re.compile(
+    r"\b(hmm+|gimana|penasaran|coba tebak|menarik nih|menarik banget|kira[- ]kira|kenapa ya|tau gak|tahu gak|tahu nggak|curious|wonder)\b",
+    re.IGNORECASE,
+)
+_PLAYFUL_RE = re.compile(
+    r"\b(hehe+|haha+|wkwk+|hihi+|yuk|gas|mantap|asyik|asik|seru banget|sip|semangat|coba deh|let'?s go)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_short_cue(sentence: str, matched_phrase: str = "") -> str:
+    """Pick a short 2-3 word cue phrase from the sentence for TTS expression sync."""
+    if matched_phrase:
+        cleaned = " ".join(_WORD_RE.findall(matched_phrase))[:32].strip()
+        if len(cleaned) >= 3:
+            return cleaned
+    words = _WORD_RE.findall(sentence)
+    if not words:
+        return ""
+    return " ".join(words[:3])[:32].strip()
+
+
+def _infer_sentence_beat(sentence: str, *, user_text: str = "", include_cue: bool = False) -> dict[str, Any]:
+    """Map a single Indonesian/English sentence to valid Live2D expression(s) and duration."""
+    text = (sentence or "").strip()
+    expressions: list[str]
+    matched_phrase = ""
+
+    if m := _SAD_RE.search(text):
+        expressions = ["sad"]
+        matched_phrase = m.group(0)
+    elif m := _NERVOUS_RE.search(text):
+        expressions = ["ghost_nervous"]
+        matched_phrase = m.group(0)
+    elif m := _SERIOUS_RE.search(text):
+        expressions = ["shadow"]
+        matched_phrase = m.group(0)
+    elif m := _SURPRISE_RE.search(text):
+        expressions = ["pupil_shrink"]
+        matched_phrase = m.group(0)
+    elif m := _AWE_RE.search(text):
+        expressions = ["ghost", "smile"]
+        matched_phrase = m.group(0)
+    elif m := _BLUSH_RE.search(text):
+        expressions = ["blush"]
+        matched_phrase = m.group(0)
+    elif user_text and _USER_PRAISE_RE.search(user_text):
+        expressions = ["blush"]
+    elif (m := _CURIOUS_RE.search(text)) or text.endswith("?"):
+        expressions = ["curious idle"]
+        matched_phrase = m.group(0) if m else ""
+    elif m := _PLAYFUL_RE.search(text):
+        expressions = ["wink"]
+        matched_phrase = m.group(0)
+    else:
+        expressions = ["smile"]
+
+    normalized = normalize_expressions(expressions) or ["smile"]
+    duration = round(max(2.5, min(6.0, 2.4 + len(text) / 30.0)), 1)
+    cue = _extract_short_cue(text, matched_phrase) if include_cue else ""
+    return {
+        "expressions": normalized,
+        "duration": duration,
+        "cue": cue,
+    }
+
+
+def infer_expression_beats(
+    text: str,
+    user_text: str = "",
+    *,
+    max_beats: int = 3,
+    include_first_cue: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Lightweight rule-based expression detector for voice replies when the LLM
+    streams plain text without invoking `set_avatar_expression`.
+
+    Returns 1..`max_beats` varied expression beats (deduping consecutive identical moods).
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
+    if not sentences:
+        sentences = [cleaned]
+
+    beats: list[dict[str, Any]] = []
+    for idx, sent in enumerate(sentences):
+        beat = _infer_sentence_beat(
+            sent,
+            user_text=user_text if idx == 0 else "",
+            include_cue=(include_first_cue or idx > 0),
+        )
+        if beats and beat["expressions"] == beats[-1]["expressions"]:
+            continue
+        beats.append(beat)
+        if len(beats) >= max_beats:
+            break
+
+    return beats

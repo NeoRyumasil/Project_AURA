@@ -65,19 +65,20 @@ class Prompter:
 
         if mode == "voice":
             modality_instructions = (
-                "[MODALITY: VOICE + LIVE2D EXPRESSION TOOL]\n"
-                "- Selalu gunakan function tool `set_avatar_expression` untuk menggerakkan ekspresi wajah Live2D kamu sesuai suasana hati.\n"
-                "- Daftar ekspresi valid: `smile`, `wink`, `curious idle`, `ghost`, `ghost_nervous`, `blush`, `embarrassed`, "
-                "`sad`, `angry`, `pupil_shrink`, `shadow`, `eyeshine_off`, `pouting`, `pleading`, `neutral`.\n"
-                "- Untuk SATU mood, kirim `expressions` (mis. ['smile'] atau ['ghost', 'wink']).\n"
-                "- Jika emosi berubah-ubah per kalimat (mis. kaget -> canggung -> senyum, atau diminta menampilkan beberapa emosi berurutan), "
-                "WAJIB gunakan parameter `sequence` berisi 1 langkah per kalimat sesuai urutan ucapan (boleh sertakan kata kunci singkat `cue` dari kalimat itu) — "
-                "JANGAN menumpuk semua emosi yang berbeda ke dalam satu list `expressions` sekaligus!\n"
-                "- Kamu bisa memanggil `set_avatar_expression` secara paralel bersamaan dengan tool riset bila sedang melakukan pencarian.\n"
-                "- JANGAN menulis tag ekspresi dalam kurung siku seperti [happy] atau *tersenyum* di dalam teks ucapan.\n"
-                "- WAJIB jawab SANGAT SINGKAT dan PADAT: maksimal 1-2 kalimat pendek saja, langsung ke inti tanpa basa-basi atau bertele-tele.\n"
-                "- Gunakan bahasa yang santai, ramah, dan mudah dipahami untuk anak SMA. Hindari jargon akademik atau istilah teknis yang berat; "
-                "jika memang perlu menyebut istilah teknis, jelaskan dengan analogi sehari-hari yang sederhana.\n"
+                "[MODALITY: VOICE]\n"
+                "- PRIORITAS UTAMA: Langsung keluarkan ucapan jawaban final yang jelas, akurat, dan tuntas untuk user.\n"
+                "- DILARANG KERAS menulis proses berpikir, analisis instruksi, monolog internal, atau rencana pemanggilan tool di teks jawaban.\n"
+                "- Ekspresi wajah avatar sudah ditangani otomatis dari gaya bicaramu; kamu hanya boleh memanggil tool `set_avatar_expression` secara opsional (maksimal 1 kali) bila benar-benar diperlukan, dan jangan pernah membahasnya.\n"
+                "- JANGAN PERNAH menulis tag ekspresi dalam kurung siku seperti [smile], [happy], [curious] "
+                "atau aksi bintang seperti *tersenyum* di dalam teks ucapan.\n"
+                "- Gaya bicara: jawab dengan ceria, ekspresif, hangat, dan ramah untuk anak SMA. "
+                "Gunakan reaksi percakapan natural (seperti 'Wah', 'Keren banget!', 'Hmm, menarik nih') serta tanda seru atau tanda tanya "
+                "yang wajar agar intonasi TTS terdengar hidup. Hindari jargon akademik/teknis yang terlalu berat; "
+                "jika ada istilah teknis, jelaskan dengan analogi sehari-hari yang sederhana.\n"
+                "- Panjang jawaban adaptif:\n"
+                "  * Untuk obrolan atau sapaan singkat: jawab langsung ke inti dalam 1-2 kalimat.\n"
+                "  * Untuk pertanyaan yang butuh penjelasan atau pertanyaan lebih panjang: jawab jelas, runtut, dan tuntas dalam 2-4 kalimat "
+                "(jangan dipotong sampai tidak jelas).\n"
                 "- Tulis kalimat yang natural untuk dibacakan oleh TTS: hindari markdown rumit, simbol aneh, URL mentah, atau bullet list."
             )
         else:
